@@ -72,8 +72,8 @@ func FromEnv(getenv func(string) string, version string) (Config, error) {
 		PollInterval:    3 * time.Second,
 		RestartServices: splitList(valueOr(getenv("RESTART_SERVICES"), "proxy")),
 	}
-	if cfg.Mode != "compose" && cfg.Mode != "development" {
-		return Config{}, errors.New("UPDATER_MODE must be compose or development")
+	if cfg.Mode != "compose" && cfg.Mode != "systemd" && cfg.Mode != "development" {
+		return Config{}, errors.New("UPDATER_MODE must be compose, systemd, or development")
 	}
 	if cfg.PassphraseFile == "" {
 		cfg.PassphraseFile = filepath.Join(cfg.BackupDir, ".passphrase")

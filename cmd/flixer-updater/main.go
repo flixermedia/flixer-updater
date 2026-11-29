@@ -21,6 +21,7 @@ import (
 	"github.com/flixermedia/flixer-updater/internal/fullbackup"
 	"github.com/flixermedia/flixer-updater/internal/monitoring"
 	"github.com/flixermedia/flixer-updater/internal/server"
+	"github.com/flixermedia/flixer-updater/internal/systemd"
 	"github.com/flixermedia/flixer-updater/internal/updater"
 )
 
@@ -117,9 +118,16 @@ func run(logger *slog.Logger) error {
 	}
 	envFiles = append(envFiles, filepath.Join(cfg.StateDir, "versions.env"))
 
+	var runtimeBackend updater.Docker
+	if cfg.Mode == "systemd" {
+		runtimeBackend = systemd.New(cfg.StateDir, systemd.ExecRunner)
+	} else {
+		runtimeBackend = docker.New(cfg.ProjectName, cfg.ProjectDir, cfg.ComposeFile, envFiles, docker.ExecRunner)
+	}
+
 	opts := updater.Options{
 		StateDir: cfg.StateDir, HealthTimeout: cfg.HealthTimeout, PollInterval: cfg.PollInterval, RestartServices: cfg.RestartServices, Logger: logger,
-		Docker: docker.New(cfg.ProjectName, cfg.ProjectDir, cfg.ComposeFile, envFiles, docker.ExecRunner),
+		Docker: runtimeBackend,
 	}
 	opts.Backup = backup.Postgres{DatabaseURL: cfg.DatabaseURL, Dir: cfg.BackupDir, Keep: cfg.BackupsKept}
 	manager, err := updater.New(opts)
@@ -129,7 +137,7 @@ func run(logger *slog.Logger) error {
 
 	backupService := &fullbackup.Service{Dir: cfg.BackupDir, PassphraseFile: cfg.PassphraseFile, ConfigDir: cfg.ConfigDir, SecretsDir: cfg.SecretsDir, CacheDir: cfg.CacheDir, AvatarsDir: cfg.AvatarsDir, AdsDir: cfg.AdsDir, PluginsDir: cfg.PluginsDir, DatabaseURL: cfg.DatabaseURL, Docker: opts.Docker, HealthWaiter: manager.WaitHealthy, HealthTimeout: cfg.HealthTimeout, PollInterval: cfg.PollInterval, Versions: func() map[string]string { return manager.Snapshot().Versions }}
 
-	handler := server.New(auth.Resolver(cfg.Token, cfg.SecretFile), cfg.Version, manager, backupService)
+	handler := server.NewWithMode(auth.Resolver(cfg.Token, cfg.SecretFile), cfg.Version, manager, cfg.Mode, backupService)
 	if cfg.Mode == "development" {
 		handler = server.NewDevelopment(auth.Resolver(cfg.Token, cfg.SecretFile), cfg.Version, manager)
 	}

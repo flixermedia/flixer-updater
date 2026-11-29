@@ -16,9 +16,17 @@ import (
 	"github.com/flixermedia/flixer-updater/internal/updater"
 )
 
-// New returns the HTTP handler. Backup routes are enabled when a service is provided.
+// New returns the HTTP handler in compose mode. Backup routes are enabled when a service is provided.
 func New(token func() string, version string, u *updater.Updater, backupServices ...*fullbackup.Service) http.Handler {
 	return newHandler(token, version, u, "compose", backupServices...)
+}
+
+// NewWithMode returns the HTTP handler for the given runtime mode ("compose" or "systemd").
+func NewWithMode(token func() string, version string, u *updater.Updater, mode string, backupServices ...*fullbackup.Service) http.Handler {
+	if mode == "" {
+		mode = "compose"
+	}
+	return newHandler(token, version, u, mode, backupServices...)
 }
 
 // NewDevelopment provides monitoring and status without operating on a shared Docker daemon.
