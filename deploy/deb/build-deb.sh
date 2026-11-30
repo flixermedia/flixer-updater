@@ -20,7 +20,8 @@ chmod 0755 "$PKG_DIR/usr/local/bin/flixer-updater"
 cat <<'EOF' >"$PKG_DIR/lib/systemd/system/flixer-updater.service"
 [Unit]
 Description=Flixer Stack Updater and Backup Restore Service
-After=network.target postgresql.service
+After=network.target postgresql.service flixer-secrets.service
+Wants=postgresql.service flixer-secrets.service
 
 [Service]
 Type=simple
