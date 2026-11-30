@@ -129,7 +129,7 @@ func (c *CLI) SelfUpdate(ctx context.Context) (bool, error) {
 	if _, err := c.runner(ctx, "apt-get", "update", "-qq"); err != nil {
 		return false, fmt.Errorf("apt-get update: %w", err)
 	}
-	out, err := c.runner(ctx, "apt-get", "install", "-y", "--only-upgrade", "flixer-updater")
+	out, err := c.runner(ctx, "apt-get", "-o", "Dpkg::Options::=--force-unsafe-io", "install", "-y", "--only-upgrade", "flixer-updater")
 	if err != nil {
 		return false, fmt.Errorf("apt-get install flixer-updater: %s: %w", out, err)
 	}
@@ -160,7 +160,7 @@ func (c *CLI) pull(ctx context.Context, services []string, versions map[string]s
 func (c *CLI) up(ctx context.Context, services []string, versions map[string]string) (string, error) {
 	pkgs := c.packageTargets(services, versions)
 	if len(pkgs) > 0 {
-		args := append([]string{"install", "-y", "--allow-downgrades"}, pkgs...)
+		args := append([]string{"-o", "Dpkg::Options::=--force-unsafe-io", "install", "-y", "--allow-downgrades"}, pkgs...)
 		if out, err := c.runner(ctx, "apt-get", args...); err != nil {
 			return out, fmt.Errorf("apt-get install %v: %s: %w", pkgs, out, err)
 		}

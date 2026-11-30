@@ -35,9 +35,9 @@ func TestComposePullAndUpWithPinnedVersions(t *testing.T) {
 	want := []string{
 		"apt-get update -qq",
 		"apt-get install -y --download-only --allow-downgrades flixer=1.13.21 flixer-web=1.4.0",
-		"apt-get install -y --allow-downgrades flixer-web=1.4.0",
+		"apt-get -o Dpkg::Options::=--force-unsafe-io install -y --allow-downgrades flixer-web=1.4.0",
 		"systemctl reload nginx",
-		"apt-get install -y --allow-downgrades flixer=1.13.21",
+		"apt-get -o Dpkg::Options::=--force-unsafe-io install -y --allow-downgrades flixer=1.13.21",
 		"systemctl restart flixer-api",
 	}
 	if !slices.Equal(calls, want) {
