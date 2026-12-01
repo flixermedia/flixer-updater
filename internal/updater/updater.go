@@ -38,6 +38,7 @@ var updateOrder = []string{"logger", "ai", "streamer", "indexer", "web", "flixer
 var (
 	releasePattern = regexp.MustCompile(`^\d{1,4}\.\d{1,4}\.\d{1,4}$`)
 	betaPattern    = regexp.MustCompile(`^dev-[0-9a-f]{7,40}$`)
+	debBetaPattern = regexp.MustCompile(`^\d{1,4}\.\d{1,4}\.\d{1,4}\+dev\.\d+\.[0-9a-f]{7,40}$`)
 	imagePattern   = regexp.MustCompile(`^[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+)+$`)
 )
 
@@ -78,6 +79,11 @@ type ConfigDocker interface {
 	ComposeWithConfig(ctx context.Context, configDir string, args ...string) (string, error)
 }
 
+// BetaDebDownloader is optionally implemented by the systemd backend to stage private beta .deb packages.
+type BetaDebDownloader interface {
+	StageBetaDebs(ctx context.Context, assets map[string]map[string]string, bearerToken string) error
+}
+
 // Backuper snapshots the database before an update.
 type Backuper interface {
 	Backup(ctx context.Context, databaseURL string) (string, error)
@@ -101,6 +107,8 @@ type Request struct {
 	Current map[string]string `json:"current"`
 	// Images optionally overrides the Docker image repository per component (e.g. ghcr.io/flixermedia/flixer-dev).
 	Images map[string]string `json:"images,omitempty"`
+	// DebAssets optionally provides per-component, per-arch private .deb asset URLs for systemd mode.
+	DebAssets map[string]map[string]string `json:"debAssets,omitempty"`
 	// RegistryAuth optionally provides short-lived credentials for private registry pulls.
 	RegistryAuth *RegistryAuth `json:"registryAuth,omitempty"`
 	// DatabaseURL is the Postgres connection string to back up. It is used for the backup only and never stored or logged.
@@ -239,7 +247,7 @@ func (u *Updater) Wait() { u.wg.Wait() }
 
 func isValidTag(channel, version string) bool {
 	if channel == "beta" {
-		return betaPattern.MatchString(version) || releasePattern.MatchString(version)
+		return betaPattern.MatchString(version) || debBetaPattern.MatchString(version) || releasePattern.MatchString(version)
 	}
 	return releasePattern.MatchString(version)
 }
@@ -315,6 +323,13 @@ func (u *Updater) Start(req Request) (Run, error) {
 		targets["updater"] = v
 	}
 	images := copyMap(req.Images)
+	var debAssets map[string]map[string]string
+	if len(req.DebAssets) > 0 {
+		debAssets = make(map[string]map[string]string, len(req.DebAssets))
+		for k, v := range req.DebAssets {
+			debAssets[k] = copyMap(v)
+		}
+	}
 	var auth *RegistryAuth
 	if req.RegistryAuth != nil {
 		cp := *req.RegistryAuth
@@ -331,7 +346,7 @@ func (u *Updater) Start(req Request) (Run, error) {
 	go func() {
 		defer monitoring.Recover()
 		defer u.wg.Done()
-		u.execute(order, targets, previous, images, auth, req.DatabaseURL)
+		u.execute(order, targets, previous, images, debAssets, auth, req.DatabaseURL)
 	}()
 	return snapshot, nil
 }
@@ -362,7 +377,7 @@ func writeIsolatedDockerConfig(auth *RegistryAuth) (string, error) {
 	return dir, nil
 }
 
-func (u *Updater) execute(order []string, targets, previous, reqImages map[string]string, auth *RegistryAuth, databaseURL string) {
+func (u *Updater) execute(order []string, targets, previous, reqImages map[string]string, debAssets map[string]map[string]string, auth *RegistryAuth, databaseURL string) {
 	ctx := context.Background()
 	snap := u.Snapshot()
 	pinnedBefore := snap.Versions
@@ -401,6 +416,21 @@ func (u *Updater) execute(order []string, targets, previous, reqImages map[strin
 	if err := u.setPinned(pinned, pinnedImages); err != nil {
 		u.finish(StatusFailed, "Could not save the new versions: "+err.Error())
 		return
+	}
+
+	if len(debAssets) > 0 {
+		if bd, ok := u.opts.Docker.(BetaDebDownloader); ok {
+			u.step("download", "Downloading beta packages")
+			token := ""
+			if auth != nil {
+				token = auth.Token
+			}
+			if err := bd.StageBetaDebs(ctx, debAssets, token); err != nil {
+				_ = u.setPinned(pinnedBefore, imagesBefore)
+				u.finish(StatusFailed, "Could not download the beta packages, so nothing was changed: "+err.Error())
+				return
+			}
+		}
 	}
 
 	services := serviceNames(order)
@@ -712,7 +742,7 @@ func (u *Updater) setPinned(versions, images map[string]string) error {
 func (u *Updater) writeVersionsFile(versions, images map[string]string) error {
 	var lines []string
 	for component, info := range Components {
-		if version := versions[component]; releasePattern.MatchString(version) || betaPattern.MatchString(version) {
+		if version := versions[component]; releasePattern.MatchString(version) || betaPattern.MatchString(version) || debBetaPattern.MatchString(version) {
 			lines = append(lines, info.EnvVar+"="+version)
 		}
 		if image := images[component]; imagePattern.MatchString(image) && info.ImageEnvVar != "" {

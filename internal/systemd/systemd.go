@@ -8,10 +8,12 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -124,8 +126,18 @@ func (c *CLI) Health(ctx context.Context, service string) (string, error) {
 	return "starting", nil
 }
 
-// SelfUpdate checks if a newer flixer-updater .deb is available in apt and upgrades/restarts it.
+// SelfUpdate checks if a newer flixer-updater .deb is available in apt (or staged beta .deb) and upgrades/restarts it.
 func (c *CLI) SelfUpdate(ctx context.Context) (bool, error) {
+	staged := c.stagedDebPath("flixer-updater")
+	if _, err := os.Stat(staged); err == nil {
+		out, installErr := c.runner(ctx, "apt-get", "-o", "Dpkg::Options::=--force-unsafe-io", "install", "-y", "--allow-downgrades", staged)
+		_ = os.Remove(staged)
+		if installErr != nil {
+			return false, fmt.Errorf("apt-get install staged flixer-updater: %s: %w", out, installErr)
+		}
+		_, _ = c.runner(ctx, "systemctl", "restart", "--no-block", "flixer-updater")
+		return true, nil
+	}
 	if _, err := c.runner(ctx, "apt-get", "update", "-qq"); err != nil {
 		return false, fmt.Errorf("apt-get update: %w", err)
 	}
@@ -141,11 +153,106 @@ func (c *CLI) SelfUpdate(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
+var componentToService = map[string]string{
+	"flixer":   "api",
+	"web":      "web",
+	"streamer": "streamer",
+	"indexer":  "indexer",
+	"ai":       "ai",
+	"logger":   "logger",
+	"updater":  "flixer-updater",
+}
+
+func (c *CLI) betaDebDir() string {
+	return filepath.Join(c.stateDir, "beta-debs")
+}
+
+func (c *CLI) stagedDebPath(pkg string) string {
+	return filepath.Join(c.betaDebDir(), pkg+".deb")
+}
+
+// StageBetaDebs downloads private beta .deb assets for the host architecture into <stateDir>/beta-debs.
+func (c *CLI) StageBetaDebs(ctx context.Context, assets map[string]map[string]string, bearerToken string) error {
+	if err := os.MkdirAll(c.betaDebDir(), 0o755); err != nil {
+		return err
+	}
+	arch := runtime.GOARCH
+	client := &http.Client{Timeout: 2 * time.Minute}
+	for component, byArch := range assets {
+		svcName, ok := componentToService[component]
+		if !ok {
+			continue
+		}
+		spec, ok := c.services[svcName]
+		if !ok || spec.Package == "" {
+			continue
+		}
+		assetURL := strings.TrimSpace(byArch[arch])
+		if assetURL == "" {
+			return fmt.Errorf("no beta .deb asset for %s (%s)", component, arch)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
+		if err != nil {
+			return err
+		}
+		if bearerToken != "" {
+			req.Header.Set("Authorization", "Bearer "+bearerToken)
+		}
+		req.Header.Set("Accept", "application/octet-stream")
+		req.Header.Set("User-Agent", "flixer-updater")
+		resp, err := client.Do(req)
+		if err != nil {
+			return fmt.Errorf("download %s beta deb: %w", component, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			return fmt.Errorf("download %s beta deb: status %d", component, resp.StatusCode)
+		}
+		dest := c.stagedDebPath(spec.Package)
+		tmp := dest + ".tmp"
+		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			_ = resp.Body.Close()
+			return err
+		}
+		_, copyErr := io.Copy(f, resp.Body)
+		closeErr := f.Close()
+		_ = resp.Body.Close()
+		if copyErr != nil {
+			_ = os.Remove(tmp)
+			return fmt.Errorf("write %s beta deb: %w", component, copyErr)
+		}
+		if closeErr != nil {
+			_ = os.Remove(tmp)
+			return closeErr
+		}
+		if err := os.Rename(tmp, dest); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *CLI) pull(ctx context.Context, services []string, versions map[string]string) (string, error) {
+	var unStaged []string
+	for _, svc := range services {
+		spec, ok := c.services[svc]
+		if !ok || spec.Package == "" {
+			continue
+		}
+		if _, err := os.Stat(c.stagedDebPath(spec.Package)); err == nil {
+			continue
+		}
+		unStaged = append(unStaged, svc)
+	}
+	if len(unStaged) == 0 {
+		return "", nil
+	}
 	if out, err := c.runner(ctx, "apt-get", "update", "-qq"); err != nil {
 		return out, fmt.Errorf("apt-get update: %s: %w", out, err)
 	}
-	pkgs := c.packageTargets(services, versions)
+	pkgs := c.packageTargets(unStaged, versions)
 	if len(pkgs) == 0 {
 		return "", nil
 	}
@@ -158,11 +265,31 @@ func (c *CLI) pull(ctx context.Context, services []string, versions map[string]s
 }
 
 func (c *CLI) up(ctx context.Context, services []string, versions map[string]string) (string, error) {
-	pkgs := c.packageTargets(services, versions)
-	if len(pkgs) > 0 {
-		args := append([]string{"-o", "Dpkg::Options::=--force-unsafe-io", "install", "-y", "--allow-downgrades"}, pkgs...)
-		if out, err := c.runner(ctx, "apt-get", args...); err != nil {
-			return out, fmt.Errorf("apt-get install %v: %s: %w", pkgs, out, err)
+	var stagedPaths []string
+	var unStaged []string
+	for _, svc := range services {
+		spec, ok := c.services[svc]
+		if !ok || spec.Package == "" {
+			continue
+		}
+		staged := c.stagedDebPath(spec.Package)
+		if _, err := os.Stat(staged); err == nil {
+			stagedPaths = append(stagedPaths, staged)
+		} else {
+			unStaged = append(unStaged, svc)
+		}
+	}
+	var targets []string
+	targets = append(targets, stagedPaths...)
+	targets = append(targets, c.packageTargets(unStaged, versions)...)
+	if len(targets) > 0 {
+		args := append([]string{"-o", "Dpkg::Options::=--force-unsafe-io", "install", "-y", "--allow-downgrades"}, targets...)
+		out, err := c.runner(ctx, "apt-get", args...)
+		for _, p := range stagedPaths {
+			_ = os.Remove(p)
+		}
+		if err != nil {
+			return out, fmt.Errorf("apt-get install %v: %s: %w", targets, out, err)
 		}
 	}
 	for _, svc := range services {

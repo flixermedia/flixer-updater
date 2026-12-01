@@ -349,3 +349,18 @@ func TestIsolatedDockerConfigWriteAndCleanup(t *testing.T) {
 		t.Fatalf("unexpected docker config: %s", raw)
 	}
 }
+
+func TestValidateDebBetaVersion(t *testing.T) {
+	if _, err := Validate(Request{
+		Channel: "stable",
+		Targets: map[string]string{"flixer": "1.13.21+dev.42.abc1234"},
+	}); err == nil {
+		t.Fatal("expected deb beta version to be rejected on stable channel")
+	}
+	if _, err := Validate(Request{
+		Channel: "beta",
+		Targets: map[string]string{"flixer": "1.13.21+dev.42.abc1234", "updater": "0.1.5+dev.12.def5678"},
+	}); err != nil {
+		t.Fatalf("expected valid deb beta version, got: %v", err)
+	}
+}
