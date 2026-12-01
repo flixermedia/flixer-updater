@@ -91,9 +91,10 @@ type Backuper interface {
 
 // RegistryAuth carries short-lived credentials for private registry pulls.
 type RegistryAuth struct {
-	Registry string `json:"registry"`
-	Username string `json:"username"`
-	Token    string `json:"token"`
+	Registry  string `json:"registry"`
+	Username  string `json:"username"`
+	Token     string `json:"token"`
+	ExpiresAt string `json:"expiresAt,omitempty"`
 }
 
 // Request asks for components to be moved to specific releases.
