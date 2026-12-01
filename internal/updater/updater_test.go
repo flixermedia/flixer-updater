@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -278,5 +279,73 @@ func TestOperationLogsHaveCorrelationAndPreserveRunDiagnostics(t *testing.T) {
 	}
 	if !strings.Contains(output.String(), `"status":"succeeded"`) {
 		t.Fatalf("missing success lifecycle record: %s", output.String())
+	}
+}
+
+func TestValidateBetaChannelAndImages(t *testing.T) {
+	if _, err := Validate(Request{
+		Channel: "stable",
+		Targets: map[string]string{"flixer": "dev-abc1234"},
+	}); err == nil {
+		t.Fatal("expected dev tag to be rejected on stable channel")
+	}
+	order, err := Validate(Request{
+		Channel: "beta",
+		Targets: map[string]string{"flixer": "dev-abc1234", "updater": "dev-def5678"},
+		Images:  map[string]string{"flixer": "ghcr.io/flixermedia/flixer-dev", "updater": "ghcr.io/flixermedia/flixer-updater-dev"},
+	})
+	if err != nil {
+		t.Fatalf("expected valid beta request, got: %v", err)
+	}
+	if len(order) != 1 || order[0] != "flixer" {
+		t.Fatalf("expected updater to be excluded from compose updateOrder, got %v", order)
+	}
+}
+
+func TestWriteVersionsFileIncludesImagesAndBetaTags(t *testing.T) {
+	u, err := New(Options{StateDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = u.setPinned(
+		map[string]string{"flixer": "dev-abc1234", "updater": "dev-def5678"},
+		map[string]string{"flixer": "ghcr.io/flixermedia/flixer-dev", "updater": "ghcr.io/flixermedia/flixer-updater-dev"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(u.VersionsFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(raw)
+	for _, want := range []string{
+		"FLIXER_IMAGE=ghcr.io/flixermedia/flixer-dev",
+		"FLIXER_VERSION=dev-abc1234",
+		"UPDATER_IMAGE=ghcr.io/flixermedia/flixer-updater-dev",
+		"UPDATER_VERSION=dev-def5678",
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("versions.env missing %q:\n%s", want, content)
+		}
+	}
+}
+
+func TestIsolatedDockerConfigWriteAndCleanup(t *testing.T) {
+	dir, err := writeIsolatedDockerConfig(&RegistryAuth{
+		Registry: "ghcr.io",
+		Username: "x-access-token",
+		Token:    "ghs_secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"ghcr.io"`) {
+		t.Fatalf("unexpected docker config: %s", raw)
 	}
 }

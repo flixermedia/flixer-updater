@@ -4,6 +4,7 @@ package updater
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,20 +20,26 @@ import (
 	"github.com/flixermedia/flixer-updater/internal/monitoring"
 )
 
-// Components maps each Flixer component to its compose service and the env variable that pins its image tag.
-var Components = map[string]struct{ Service, EnvVar string }{
-	"flixer":   {"api", "FLIXER_VERSION"},
-	"web":      {"web", "WEB_VERSION"},
-	"streamer": {"streamer", "STREAMER_VERSION"},
-	"indexer":  {"indexer", "INDEXER_VERSION"},
-	"ai":       {"ai", "AI_VERSION"},
-	"logger":   {"logger", "LOGGER_VERSION"},
+// Components maps each Flixer component to its compose service and the env variables that pin its image and tag.
+var Components = map[string]struct{ Service, EnvVar, ImageEnvVar string }{
+	"flixer":   {"api", "FLIXER_VERSION", "FLIXER_IMAGE"},
+	"web":      {"web", "WEB_VERSION", "WEB_IMAGE"},
+	"streamer": {"streamer", "STREAMER_VERSION", "STREAMER_IMAGE"},
+	"indexer":  {"indexer", "INDEXER_VERSION", "INDEXER_IMAGE"},
+	"ai":       {"ai", "AI_VERSION", "AI_IMAGE"},
+	"logger":   {"logger", "LOGGER_VERSION", "LOGGER_IMAGE"},
+	"updater":  {"flixer-updater", "UPDATER_VERSION", "UPDATER_IMAGE"},
 }
 
 // updateOrder keeps the API last: it is the service that asked for the update, and the dashboard needs it back.
+// updater is excluded because it self-updates after all other services are healthy.
 var updateOrder = []string{"logger", "ai", "streamer", "indexer", "web", "flixer"}
 
-var releasePattern = regexp.MustCompile(`^\d{1,4}\.\d{1,4}\.\d{1,4}$`)
+var (
+	releasePattern = regexp.MustCompile(`^\d{1,4}\.\d{1,4}\.\d{1,4}$`)
+	betaPattern    = regexp.MustCompile(`^dev-[0-9a-f]{7,40}$`)
+	imagePattern   = regexp.MustCompile(`^[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+)+$`)
+)
 
 // Status values of a run.
 const (
@@ -61,18 +68,41 @@ type SelfUpdater interface {
 	SelfUpdate(ctx context.Context) (bool, error)
 }
 
+// SelfUpdaterWithOptions is optionally implemented by Docker to pass an isolated config dir and target image ref.
+type SelfUpdaterWithOptions interface {
+	SelfUpdateWithOptions(ctx context.Context, configDir, targetImage string) (bool, error)
+}
+
+// ConfigDocker is optionally implemented by Docker to run compose commands with an isolated --config dir.
+type ConfigDocker interface {
+	ComposeWithConfig(ctx context.Context, configDir string, args ...string) (string, error)
+}
+
 // Backuper snapshots the database before an update.
 type Backuper interface {
 	Backup(ctx context.Context, databaseURL string) (string, error)
 }
 
+// RegistryAuth carries short-lived credentials for private registry pulls.
+type RegistryAuth struct {
+	Registry string `json:"registry"`
+	Username string `json:"username"`
+	Token    string `json:"token"`
+}
+
 // Request asks for components to be moved to specific releases.
 type Request struct {
-	// Targets maps component to the X.Y.Z release to install.
+	// Channel is "stable" (default) or "beta".
+	Channel string `json:"channel,omitempty"`
+	// Targets maps component to the X.Y.Z or dev-<sha> release to install.
 	Targets map[string]string `json:"targets"`
 	// Current maps component to the release the caller sees running; used as the rollback target when the updater has
 	// not pinned one itself yet.
 	Current map[string]string `json:"current"`
+	// Images optionally overrides the Docker image repository per component (e.g. ghcr.io/flixermedia/flixer-dev).
+	Images map[string]string `json:"images,omitempty"`
+	// RegistryAuth optionally provides short-lived credentials for private registry pulls.
+	RegistryAuth *RegistryAuth `json:"registryAuth,omitempty"`
 	// DatabaseURL is the Postgres connection string to back up. It is used for the backup only and never stored or logged.
 	DatabaseURL string `json:"databaseUrl"`
 }
@@ -106,7 +136,9 @@ type RunStep struct {
 type state struct {
 	// Versions are the releases pinned by the updater, per component.
 	Versions map[string]string `json:"versions"`
-	Run      *Run              `json:"run"`
+	// Images are the image repositories pinned by the updater, per component.
+	Images map[string]string `json:"images,omitempty"`
+	Run    *Run              `json:"run"`
 }
 
 // Options configures an Updater.
@@ -154,6 +186,9 @@ func New(opts Options) (*Updater, error) {
 		if u.state.Versions == nil {
 			u.state.Versions = map[string]string{}
 		}
+		if u.state.Images == nil {
+			u.state.Images = map[string]string{}
+		}
 	}
 	if run := u.state.Run; run != nil && run.Status == StatusRunning {
 		now := time.Now().UTC()
@@ -161,7 +196,7 @@ func New(opts Options) (*Updater, error) {
 		u.log.Warn("operation interrupted by updater restart", "task_id", run.ID, "operation_id", run.ID, "operation_kind", run.Kind)
 		u.setMaintenance(false)
 	}
-	if err := u.writeVersionsFile(u.state.Versions); err != nil {
+	if err := u.writeVersionsFile(u.state.Versions, u.state.Images); err != nil {
 		return nil, err
 	}
 	return u, u.save()
@@ -175,6 +210,7 @@ func (u *Updater) statePath() string { return filepath.Join(u.opts.StateDir, "st
 // Snapshot is the externally visible state.
 type Snapshot struct {
 	Versions map[string]string `json:"versions"`
+	Images   map[string]string `json:"images,omitempty"`
 	Run      *Run              `json:"run"`
 }
 
@@ -182,9 +218,12 @@ type Snapshot struct {
 func (u *Updater) Snapshot() Snapshot {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	snapshot := Snapshot{Versions: map[string]string{}}
+	snapshot := Snapshot{Versions: map[string]string{}, Images: map[string]string{}}
 	for key, value := range u.state.Versions {
 		snapshot.Versions[key] = value
+	}
+	for key, value := range u.state.Images {
+		snapshot.Images[key] = value
 	}
 	if u.state.Run != nil {
 		run := *u.state.Run
@@ -198,10 +237,28 @@ func (u *Updater) Snapshot() Snapshot {
 // Wait blocks until the current run, if any, has finished.
 func (u *Updater) Wait() { u.wg.Wait() }
 
+func isValidTag(channel, version string) bool {
+	if channel == "beta" {
+		return betaPattern.MatchString(version) || releasePattern.MatchString(version)
+	}
+	return releasePattern.MatchString(version)
+}
+
 // Validate checks a request and returns the targets in a safe update order.
 func Validate(req Request) ([]string, error) {
+	if req.Channel != "" && req.Channel != "stable" && req.Channel != "beta" {
+		return nil, fmt.Errorf("%w: unsupported channel %q", ErrInvalid, req.Channel)
+	}
 	if len(req.Targets) == 0 {
 		return nil, fmt.Errorf("%w: no components to update", ErrInvalid)
+	}
+	for component, image := range req.Images {
+		if _, known := Components[component]; !known {
+			return nil, fmt.Errorf("%w: unknown component %q in images", ErrInvalid, component)
+		}
+		if !imagePattern.MatchString(image) {
+			return nil, fmt.Errorf("%w: invalid image %q for %s", ErrInvalid, image, component)
+		}
 	}
 	var ordered []string
 	for _, component := range updateOrder {
@@ -209,12 +266,19 @@ func Validate(req Request) ([]string, error) {
 		if !wanted {
 			continue
 		}
-		if !releasePattern.MatchString(version) {
+		if !isValidTag(req.Channel, version) {
 			return nil, fmt.Errorf("%w: %q is not a release version for %s", ErrInvalid, version, component)
 		}
 		ordered = append(ordered, component)
 	}
-	if len(ordered) != len(req.Targets) {
+	expected := len(ordered)
+	if version, wanted := req.Targets["updater"]; wanted {
+		if !isValidTag(req.Channel, version) {
+			return nil, fmt.Errorf("%w: %q is not a release version for updater", ErrInvalid, version)
+		}
+		expected++
+	}
+	if expected != len(req.Targets) {
 		for component := range req.Targets {
 			if _, known := Components[component]; !known {
 				return nil, fmt.Errorf("%w: unknown component %q", ErrInvalid, component)
@@ -239,13 +303,22 @@ func (u *Updater) Start(req Request) (Run, error) {
 	for _, component := range order {
 		if pinned := u.state.Versions[component]; pinned != "" {
 			previous[component] = pinned
-		} else if current := req.Current[component]; releasePattern.MatchString(current) {
+		} else if current := req.Current[component]; isValidTag(req.Channel, current) || releasePattern.MatchString(current) {
 			previous[component] = current
 		}
 	}
 	targets := map[string]string{}
 	for _, component := range order {
 		targets[component] = req.Targets[component]
+	}
+	if v, ok := req.Targets["updater"]; ok {
+		targets["updater"] = v
+	}
+	images := copyMap(req.Images)
+	var auth *RegistryAuth
+	if req.RegistryAuth != nil {
+		cp := *req.RegistryAuth
+		auth = &cp
 	}
 	run := &Run{ID: newID(), Status: StatusRunning, Kind: "update", Step: "starting", StartedAt: time.Now().UTC(), Targets: targets, Previous: previous}
 	u.state.Run = run
@@ -258,16 +331,53 @@ func (u *Updater) Start(req Request) (Run, error) {
 	go func() {
 		defer monitoring.Recover()
 		defer u.wg.Done()
-		u.execute(order, targets, previous, req.DatabaseURL)
+		u.execute(order, targets, previous, images, auth, req.DatabaseURL)
 	}()
 	return snapshot, nil
 }
 
-func (u *Updater) execute(order []string, targets, previous map[string]string, databaseURL string) {
+func writeIsolatedDockerConfig(auth *RegistryAuth) (string, error) {
+	if auth == nil || auth.Token == "" || auth.Registry == "" {
+		return "", nil
+	}
+	dir, err := os.MkdirTemp("", "flixer-docker-config-*")
+	if err != nil {
+		return "", err
+	}
+	creds := base64.StdEncoding.EncodeToString([]byte(auth.Username + ":" + auth.Token))
+	payload := map[string]any{
+		"auths": map[string]any{
+			auth.Registry: map[string]string{"auth": creds},
+		},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), raw, 0o600); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
+}
+
+func (u *Updater) execute(order []string, targets, previous, reqImages map[string]string, auth *RegistryAuth, databaseURL string) {
 	ctx := context.Background()
-	pinnedBefore := u.Snapshot().Versions
+	snap := u.Snapshot()
+	pinnedBefore := snap.Versions
+	imagesBefore := snap.Images
 	u.setMaintenance(true)
 	defer u.setMaintenance(false)
+
+	configDir, err := writeIsolatedDockerConfig(auth)
+	if err != nil {
+		u.finish(StatusFailed, "Could not prepare registry credentials: "+err.Error())
+		return
+	}
+	if configDir != "" {
+		defer os.RemoveAll(configDir)
+	}
 
 	if u.opts.Backup != nil {
 		u.step("backup", "Backing up the database")
@@ -284,17 +394,29 @@ func (u *Updater) execute(order []string, targets, previous map[string]string, d
 	for component, version := range targets {
 		pinned[component] = version
 	}
-	if err := u.setVersions(pinned); err != nil {
+	pinnedImages := copyMap(imagesBefore)
+	for component, image := range reqImages {
+		pinnedImages[component] = image
+	}
+	if err := u.setPinned(pinned, pinnedImages); err != nil {
 		u.finish(StatusFailed, "Could not save the new versions: "+err.Error())
 		return
 	}
 
 	services := serviceNames(order)
-	u.step("pull", "Downloading new images")
-	if _, err := u.opts.Docker.Compose(ctx, append([]string{"pull"}, services...)...); err != nil {
-		_ = u.setVersions(pinnedBefore)
-		u.finish(StatusFailed, "Could not download the new images, so nothing was changed: "+err.Error())
-		return
+	if len(services) > 0 {
+		u.step("pull", "Downloading new images")
+		var pullErr error
+		if cd, ok := u.opts.Docker.(ConfigDocker); ok && configDir != "" {
+			_, pullErr = cd.ComposeWithConfig(ctx, configDir, append([]string{"pull"}, services...)...)
+		} else {
+			_, pullErr = u.opts.Docker.Compose(ctx, append([]string{"pull"}, services...)...)
+		}
+		if pullErr != nil {
+			_ = u.setPinned(pinnedBefore, imagesBefore)
+			u.finish(StatusFailed, "Could not download the new images, so nothing was changed: "+pullErr.Error())
+			return
+		}
 	}
 
 	NormalizeOwnership(u.log, u.opts.DataPaths...)
@@ -305,29 +427,41 @@ func (u *Updater) execute(order []string, targets, previous map[string]string, d
 		u.step("update:"+component, fmt.Sprintf("Updating %s to %s", component, targets[component]))
 		touched = append(touched, component)
 		if _, err := u.opts.Docker.Compose(ctx, "up", "--detach", "--no-deps", service); err != nil {
-			u.rollback(ctx, touched, targets, previous, pinnedBefore, fmt.Sprintf("Could not start %s: %v", component, err))
+			u.rollback(ctx, touched, targets, previous, pinnedBefore, imagesBefore, fmt.Sprintf("Could not start %s: %v", component, err))
 			return
 		}
 		u.step("verify:"+component, fmt.Sprintf("Waiting for %s to be healthy", component))
 		if err := u.waitHealthy(ctx, service); err != nil {
-			u.rollback(ctx, touched, targets, previous, pinnedBefore, fmt.Sprintf("%s did not become healthy: %v", component, err))
+			u.rollback(ctx, touched, targets, previous, pinnedBefore, imagesBefore, fmt.Sprintf("%s did not become healthy: %v", component, err))
 			return
 		}
 	}
 
 	if err := u.restartProxies(ctx); err != nil {
-		u.rollback(ctx, touched, targets, previous, pinnedBefore, "Could not reconnect the reverse proxy: "+err.Error())
+		u.rollback(ctx, touched, targets, previous, pinnedBefore, imagesBefore, "Could not reconnect the reverse proxy: "+err.Error())
 		return
 	}
 	for _, component := range order {
 		u.step("verify-final:"+component, fmt.Sprintf("Checking %s after the rollout", component))
 		if err := u.waitHealthy(ctx, Components[component].Service); err != nil {
-			u.rollback(ctx, touched, targets, previous, pinnedBefore, fmt.Sprintf("%s did not remain healthy after the rollout: %v", component, err))
+			u.rollback(ctx, touched, targets, previous, pinnedBefore, imagesBefore, fmt.Sprintf("%s did not remain healthy after the rollout: %v", component, err))
 			return
 		}
 	}
 	u.finish(StatusSucceeded, "")
-	if su, ok := u.opts.Docker.(SelfUpdater); ok {
+	targetUpdaterImage := ""
+	if v, ok := targets["updater"]; ok {
+		if img := pinnedImages["updater"]; img != "" {
+			targetUpdaterImage = img + ":" + v
+		}
+	}
+	if suOpt, ok := u.opts.Docker.(SelfUpdaterWithOptions); ok {
+		if updated, err := suOpt.SelfUpdateWithOptions(ctx, configDir, targetUpdaterImage); err != nil {
+			u.log.Warn("flixer-updater self-update check failed", "error", err)
+		} else if updated {
+			u.log.Info("flixer-updater self-update scheduled")
+		}
+	} else if su, ok := u.opts.Docker.(SelfUpdater); ok {
 		if updated, err := su.SelfUpdate(ctx); err != nil {
 			u.log.Warn("flixer-updater self-update check failed", "error", err)
 		} else if updated {
@@ -411,7 +545,7 @@ func (u *Updater) StartOperation(kind, backupName string, encrypted bool, operat
 }
 
 // rollback pins the previous releases again and recreates every component that was already touched.
-func (u *Updater) rollback(ctx context.Context, touched []string, targets, previous, pinnedBefore map[string]string, reason string) {
+func (u *Updater) rollback(ctx context.Context, touched []string, targets, previous, pinnedBefore, imagesBefore map[string]string, reason string) {
 	u.logf("%s", reason)
 	u.step("rollback", "Rolling back to the previous versions")
 
@@ -425,7 +559,7 @@ func (u *Updater) rollback(ctx context.Context, touched []string, targets, previ
 			stuck = append(stuck, component)
 		}
 	}
-	if err := u.setVersions(restore); err != nil {
+	if err := u.setPinned(restore, imagesBefore); err != nil {
 		u.finish(StatusRollbackFailed, reason+" Rolling back failed as well: "+err.Error())
 		return
 	}
@@ -564,21 +698,25 @@ func (u *Updater) mutate(change func(*Run)) {
 	}
 }
 
-func (u *Updater) setVersions(versions map[string]string) error {
-	if err := u.writeVersionsFile(versions); err != nil {
+func (u *Updater) setPinned(versions, images map[string]string) error {
+	if err := u.writeVersionsFile(versions, images); err != nil {
 		return err
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.state.Versions = copyMap(versions)
+	u.state.Images = copyMap(images)
 	return u.saveLocked()
 }
 
-func (u *Updater) writeVersionsFile(versions map[string]string) error {
+func (u *Updater) writeVersionsFile(versions, images map[string]string) error {
 	var lines []string
 	for component, info := range Components {
-		if version := versions[component]; releasePattern.MatchString(version) {
+		if version := versions[component]; releasePattern.MatchString(version) || betaPattern.MatchString(version) {
 			lines = append(lines, info.EnvVar+"="+version)
+		}
+		if image := images[component]; imagePattern.MatchString(image) && info.ImageEnvVar != "" {
+			lines = append(lines, info.ImageEnvVar+"="+image)
 		}
 	}
 	sort.Strings(lines)
