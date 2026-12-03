@@ -11,7 +11,7 @@ import (
 const targetUIDGID = 1000
 
 // DefaultDataPaths are the data directories that moved from legacy container UIDs to 1000:1000.
-var DefaultDataPaths = []string{"/data/cache", "/data/ai"}
+var DefaultDataPaths = []string{"/data/cache", "/data/ai", "/data/radio"}
 
 // NormalizeOwnership ensures every non-symlink entry under each existing directory is owned by 1000:1000.
 // Errors on individual entries are logged and ignored so a single unreadable path never blocks updates.
