@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -92,6 +93,7 @@ func run(logger *slog.Logger) error {
 		<-monitoringDone
 	}()
 
+	var composeFiles []string
 	if cfg.Mode == "compose" && (cfg.ProjectName == "" || cfg.ProjectDir == "" || cfg.ComposeFile == "") {
 		labels, err := docker.DetectProject(ctx, docker.ExecRunner, docker.Hostname())
 		if err != nil {
@@ -100,10 +102,27 @@ func run(logger *slog.Logger) error {
 		cfg.ProjectName = firstNonEmpty(cfg.ProjectName, labels.Project)
 		cfg.ProjectDir = firstNonEmpty(cfg.ProjectDir, labels.WorkingDir)
 		cfg.ComposeFile = firstNonEmpty(cfg.ComposeFile, labels.ConfigFile)
+		if len(labels.ConfigFiles) > 0 {
+			composeFiles = labels.ConfigFiles
+		}
 	}
 	if cfg.Mode == "compose" {
-		if _, err := os.Stat(cfg.ComposeFile); err != nil {
-			return errors.New("the compose file " + cfg.ComposeFile + " is not visible in the container; mount the project folder at the same path it has on the host")
+		if len(composeFiles) == 0 {
+			for _, part := range strings.FieldsFunc(cfg.ComposeFile, func(r rune) bool { return r == ',' || r == os.PathListSeparator }) {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				if !filepath.IsAbs(part) {
+					part = filepath.Join(cfg.ProjectDir, part)
+				}
+				composeFiles = append(composeFiles, part)
+			}
+		}
+		for _, file := range composeFiles {
+			if _, err := os.Stat(file); err != nil {
+				return errors.New("the compose file " + file + " is not visible in the container; mount the project folder at the same path it has on the host")
+			}
 		}
 		go func() {
 			defer monitoring.Recover()
@@ -122,7 +141,7 @@ func run(logger *slog.Logger) error {
 	if cfg.Mode == "systemd" {
 		runtimeBackend = systemd.New(cfg.StateDir, systemd.ExecRunner)
 	} else {
-		runtimeBackend = docker.New(cfg.ProjectName, cfg.ProjectDir, cfg.ComposeFile, envFiles, docker.ExecRunner)
+		runtimeBackend = docker.NewWithFiles(cfg.ProjectName, cfg.ProjectDir, composeFiles, envFiles, docker.ExecRunner)
 	}
 
 	opts := updater.Options{

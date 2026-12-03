@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -77,6 +78,11 @@ type SelfUpdaterWithOptions interface {
 // ConfigDocker is optionally implemented by Docker to run compose commands with an isolated --config dir.
 type ConfigDocker interface {
 	ComposeWithConfig(ctx context.Context, configDir string, args ...string) (string, error)
+}
+
+// GPUConfigRefresher is optionally implemented by Docker to update docker-compose.gpu-*.yml overrides from the api image.
+type GPUConfigRefresher interface {
+	RefreshGPUConfigs(ctx context.Context) (bool, error)
 }
 
 // BetaDebDownloader is optionally implemented by the systemd backend to stage private beta .deb packages.
@@ -451,6 +457,14 @@ func (u *Updater) execute(order []string, targets, previous, reqImages map[strin
 	}
 
 	NormalizeOwnership(u.log, u.opts.DataPaths...)
+
+	if refresher, ok := u.opts.Docker.(GPUConfigRefresher); ok {
+		if gpuUpdated, err := refresher.RefreshGPUConfigs(ctx); err != nil {
+			u.log.Warn("could not refresh docker GPU compose config", "error", err)
+		} else if gpuUpdated && !slices.Contains(order, "streamer") {
+			order = append(order, "streamer")
+		}
+	}
 
 	var touched []string
 	for _, component := range order {

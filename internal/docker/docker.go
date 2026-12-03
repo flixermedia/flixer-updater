@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -37,18 +38,34 @@ func firstArgs(args []string) string {
 
 // CLI runs docker compose commands against one project.
 type CLI struct {
-	base      []string
-	configDir string
-	run       Runner
+	base         []string
+	projectDir   string
+	composeFiles []string
+	configDir    string
+	run          Runner
 }
 
 // New returns a CLI for the compose project. envFiles are read in order, later files winning.
 func New(project, projectDir, composeFile string, envFiles []string, run Runner) *CLI {
-	base := []string{"compose", "--project-name", project, "--project-directory", projectDir, "--file", composeFile}
+	return NewWithFiles(project, projectDir, []string{composeFile}, envFiles, run)
+}
+
+// NewWithFiles returns a CLI for the compose project with one or more compose files.
+func NewWithFiles(project, projectDir string, composeFiles, envFiles []string, run Runner) *CLI {
+	base := []string{"compose", "--project-name", project, "--project-directory", projectDir}
+	var files []string
+	for _, file := range composeFiles {
+		file = strings.TrimSpace(file)
+		if file == "" {
+			continue
+		}
+		files = append(files, file)
+		base = append(base, "--file", file)
+	}
 	for _, file := range envFiles {
 		base = append(base, "--env-file", file)
 	}
-	return &CLI{base: base, run: run}
+	return &CLI{base: base, projectDir: projectDir, composeFiles: files, run: run}
 }
 
 // WithConfigDir returns a copy of CLI that passes --config <dir> to docker commands.
@@ -89,11 +106,59 @@ func (c *CLI) Health(ctx context.Context, service string) (string, error) {
 	return strings.TrimSpace(state), err
 }
 
+// RefreshGPUConfigs updates any active docker-compose.gpu-*.yml override files from the pulled api image.
+func (c *CLI) RefreshGPUConfigs(ctx context.Context) (bool, error) {
+	updated := false
+	for _, file := range c.composeFiles {
+		base := filepath.Base(file)
+		if !strings.HasPrefix(base, "docker-compose.gpu-") || !strings.HasSuffix(base, ".yml") {
+			continue
+		}
+		content, err := c.Compose(ctx, "run", "--rm", "--no-deps", "--entrypoint", "cat", "api", "/opt/resources/"+base)
+		if err != nil || strings.TrimSpace(content) == "" {
+			continue
+		}
+		existing, readErr := os.ReadFile(file)
+		if readErr == nil && string(existing) == content {
+			continue
+		}
+		if err := writeFileAtomic(file, []byte(content), 0o644); err != nil {
+			return updated, fmt.Errorf("write %s: %w", file, err)
+		}
+		updated = true
+	}
+	return updated, nil
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Chmod(tmpPath, mode); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, path)
+}
+
 // ProjectLabels are what compose records on every container it creates.
 type ProjectLabels struct {
-	Project    string
-	WorkingDir string
-	ConfigFile string
+	Project     string
+	WorkingDir  string
+	ConfigFile  string
+	ConfigFiles []string
 }
 
 // DetectProject reads the compose labels of a container, normally the updater itself.
@@ -106,10 +171,21 @@ func DetectProject(ctx context.Context, run Runner, container string) (ProjectLa
 	if err := json.Unmarshal([]byte(output), &labels); err != nil {
 		return ProjectLabels{}, fmt.Errorf("read container labels: %w", err)
 	}
+	var configFiles []string
+	for _, entry := range strings.Split(labels["com.docker.compose.project.config_files"], ",") {
+		if trimmed := strings.TrimSpace(entry); trimmed != "" {
+			configFiles = append(configFiles, trimmed)
+		}
+	}
+	firstConfig := ""
+	if len(configFiles) > 0 {
+		firstConfig = configFiles[0]
+	}
 	found := ProjectLabels{
-		Project:    labels["com.docker.compose.project"],
-		WorkingDir: labels["com.docker.compose.project.working_dir"],
-		ConfigFile: strings.Split(labels["com.docker.compose.project.config_files"], ",")[0],
+		Project:     labels["com.docker.compose.project"],
+		WorkingDir:  labels["com.docker.compose.project.working_dir"],
+		ConfigFile:  firstConfig,
+		ConfigFiles: configFiles,
 	}
 	if found.Project == "" {
 		return found, fmt.Errorf("container %q was not started by docker compose", container)
