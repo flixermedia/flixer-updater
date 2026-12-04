@@ -106,12 +106,15 @@ func (c *CLI) Health(ctx context.Context, service string) (string, error) {
 	return strings.TrimSpace(state), err
 }
 
-// RefreshGPUConfigs updates any active docker-compose.gpu-*.yml override files from the pulled api image.
+// RefreshGPUConfigs updates active docker-compose.yml and docker-compose.gpu-*.yml files from the pulled api image.
 func (c *CLI) RefreshGPUConfigs(ctx context.Context) (bool, error) {
-	updated := false
+	gpuUpdated := false
+	composeUpdated := false
 	for _, file := range c.composeFiles {
 		base := filepath.Base(file)
-		if !strings.HasPrefix(base, "docker-compose.gpu-") || !strings.HasSuffix(base, ".yml") {
+		isBaseCompose := base == "docker-compose.yml"
+		isGPUCompose := strings.HasPrefix(base, "docker-compose.gpu-") && strings.HasSuffix(base, ".yml")
+		if !isBaseCompose && !isGPUCompose {
 			continue
 		}
 		content, err := c.Compose(ctx, "run", "--rm", "--no-deps", "--entrypoint", "cat", "api", "/opt/resources/"+base)
@@ -123,11 +126,19 @@ func (c *CLI) RefreshGPUConfigs(ctx context.Context) (bool, error) {
 			continue
 		}
 		if err := writeFileAtomic(file, []byte(content), 0o644); err != nil {
-			return updated, fmt.Errorf("write %s: %w", file, err)
+			return gpuUpdated, fmt.Errorf("write %s: %w", file, err)
 		}
-		updated = true
+		if isGPUCompose {
+			gpuUpdated = true
+		} else {
+			composeUpdated = true
+		}
 	}
-	return updated, nil
+	if composeUpdated {
+		// Reconcile infra services whose limits/env live in docker-compose.yml (no-op if unchanged).
+		_, _ = c.Compose(ctx, "up", "--detach", "--no-deps", "meilisearch")
+	}
+	return gpuUpdated, nil
 }
 
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {

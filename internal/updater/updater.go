@@ -460,9 +460,13 @@ func (u *Updater) execute(order []string, targets, previous, reqImages map[strin
 
 	if refresher, ok := u.opts.Docker.(GPUConfigRefresher); ok {
 		if gpuUpdated, err := refresher.RefreshGPUConfigs(ctx); err != nil {
-			u.log.Warn("could not refresh docker GPU compose config", "error", err)
-		} else if gpuUpdated && !slices.Contains(order, "streamer") {
-			order = append(order, "streamer")
+			u.log.Warn("could not refresh docker compose config", "error", err)
+		} else if gpuUpdated {
+			for _, svc := range []string{"streamer", "indexer"} {
+				if !slices.Contains(order, svc) {
+					order = append(order, svc)
+				}
+			}
 		}
 	}
 
