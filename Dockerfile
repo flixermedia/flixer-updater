@@ -27,7 +27,7 @@ ENV APP_VERSION=${APP_VERSION} \
 EXPOSE 8093
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=5 \
-    CMD wget -qO- "http://127.0.0.1:${PORT}/health" >/dev/null || exit 1
+    CMD wget -qO- "http://127.0.0.1:${PORT}/healthz" >/dev/null || exit 1
 
 # Runs as root: access to the Docker socket is what the updater is for.
 ENTRYPOINT ["flixer-updater"]

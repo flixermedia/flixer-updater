@@ -41,7 +41,7 @@ func TestFetchConfiguration(t *testing.T) {
 func TestLoadRetriesUntilDisabledConfigurationAvailable(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/sentry/config/updater" {
+		if r.URL.Path != "/api/v1/sentry/config/updater" {
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
 		if calls.Add(1) == 1 {
