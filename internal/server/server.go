@@ -40,32 +40,32 @@ func newHandler(token func() string, version string, u *updater.Updater, mode st
 	if len(backupServices) > 0 {
 		backups = backupServices[0]
 	}
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": version})
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeData(w, http.StatusOK, map[string]string{"status": "ok", "version": version})
 	})
-	mux.HandleFunc("GET /v1/status", authed(token, func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"version": version, "state": u.Snapshot(), "mode": mode})
+	mux.HandleFunc("GET /api/v1/system/status", authed(token, func(w http.ResponseWriter, _ *http.Request) {
+		writeData(w, http.StatusOK, map[string]any{"version": version, "state": u.Snapshot(), "mode": mode})
 	}))
-	mux.HandleFunc("POST /v1/update", authed(token, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/v1/system/updates", authed(token, func(w http.ResponseWriter, r *http.Request) {
 		if mode == "development" {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "Native development checkouts cannot be updated by the Compose updater."})
+			writeError(w, http.StatusConflict, "development_mode", "Native development checkouts cannot be updated by the Compose updater.", nil)
 			return
 		}
 		var req updater.Request
 		if err := decodeJSON(w, r, &req); err != nil {
-			writeJSON(w, 400, map[string]string{"error": "The request body must be valid JSON."})
+			writeError(w, http.StatusBadRequest, "invalid_json", "The request body must be valid JSON.", nil)
 			return
 		}
 		run, err := u.Start(req)
 		switch {
 		case errors.Is(err, updater.ErrBusy):
-			writeJSON(w, 409, map[string]string{"error": err.Error(), "code": "busy"})
+			writeError(w, http.StatusConflict, "busy", err.Error(), nil)
 		case errors.Is(err, updater.ErrInvalid):
-			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), nil)
 		case err != nil:
-			writeJSON(w, 500, map[string]string{"error": "The update could not be started."})
+			writeError(w, http.StatusInternalServerError, "update_failed", "The update could not be started.", nil)
 		default:
-			writeJSON(w, 202, run)
+			writeData(w, http.StatusAccepted, run)
 		}
 	}))
 	if backups != nil {
@@ -75,15 +75,15 @@ func newHandler(token func() string, version string, u *updater.Updater, mode st
 }
 
 func registerBackups(mux *http.ServeMux, token func() string, u *updater.Updater, b *fullbackup.Service) {
-	mux.HandleFunc("POST /v1/backups/{name}/restore", authed(token, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/v1/backups/{name}/restore", authed(token, func(w http.ResponseWriter, r *http.Request) {
 		var req fullbackup.RestoreRequest
 		if decodeJSON(w, r, &req) != nil {
-			writeJSON(w, 400, map[string]string{"error": "The request body must be valid JSON."})
+			writeError(w, http.StatusBadRequest, "invalid_json", "The request body must be valid JSON.", nil)
 			return
 		}
 		stored, err := b.ReadPassphrase()
 		if err != nil {
-			writeJSON(w, 500, map[string]string{"error": "Could not read passphrase state."})
+			writeError(w, http.StatusInternalServerError, "passphrase_read_failed", "Could not read passphrase state.", nil)
 			return
 		}
 		pass := req.Passphrase
@@ -94,19 +94,19 @@ func registerBackups(mux *http.ServeMux, token func() string, u *updater.Updater
 		if err != nil {
 			switch {
 			case errors.Is(err, fullbackup.ErrBadPassphrase):
-				writeJSON(w, 400, map[string]string{"error": err.Error(), "code": "bad_passphrase"})
+				writeError(w, http.StatusBadRequest, "bad_passphrase", err.Error(), nil)
 			case errors.Is(err, fullbackup.ErrCorrupt):
-				writeJSON(w, 400, map[string]string{"error": err.Error(), "code": "corrupt"})
+				writeError(w, http.StatusBadRequest, "corrupt", err.Error(), nil)
 			case errors.Is(err, fullbackup.ErrInvalid):
-				writeJSON(w, 400, map[string]string{"error": err.Error()})
+				writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), nil)
 			default:
-				http.NotFound(w, r)
+				writeError(w, http.StatusNotFound, "not_found", "Backup archive not found.", nil)
 			}
 			return
 		}
 		if err := b.ValidateDatabaseURL(req.DatabaseURL); err != nil {
 			prepared.Close()
-			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), nil)
 			return
 		}
 		run, err := u.StartOperation("restore", "", prepared.Header.Encrypted, func(p updater.Progress) error {
@@ -120,12 +120,12 @@ func registerBackups(mux *http.ServeMux, token func() string, u *updater.Updater
 		})
 		if errors.Is(err, updater.ErrBusy) {
 			prepared.Close()
-			writeJSON(w, 409, map[string]string{"error": err.Error(), "code": "busy"})
+			writeError(w, http.StatusConflict, "busy", err.Error(), nil)
 		} else if err != nil {
 			prepared.Close()
-			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), nil)
 		} else {
-			writeJSON(w, 202, run)
+			writeData(w, http.StatusAccepted, run)
 		}
 	}))
 }
@@ -153,12 +153,27 @@ func authed(token func() string, next http.HandlerFunc) http.HandlerFunc {
 		expected := token()
 		if !found || expected == "" || subtle.ConstantTimeCompare([]byte(supplied), []byte(expected)) != 1 {
 			w.Header().Set("WWW-Authenticate", "Bearer")
-			writeJSON(w, 401, map[string]string{"error": "A valid updater token is required."})
+			writeError(w, http.StatusUnauthorized, "unauthorized", "A valid updater token is required.", nil)
 			return
 		}
 		next(w, r)
 	}
 }
+
+func writeData(w http.ResponseWriter, status int, data any) {
+	writeJSON(w, status, map[string]any{"data": data})
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string, details any) {
+	writeJSON(w, status, map[string]any{
+		"error": map[string]any{
+			"code":    code,
+			"message": message,
+			"details": details,
+		},
+	})
+}
+
 func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

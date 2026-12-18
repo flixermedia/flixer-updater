@@ -73,10 +73,10 @@ go test -race ./...
 
 | Route | Function |
 | --- | --- |
-| `GET /health` | Internal liveness check. |
-| `GET /v1/status` | Current version pins and operation status (bearer auth). |
-| `POST /v1/update` | Start a pinned component update (bearer auth). |
-| `POST /v1/backups/{name}/restore` | Validate and restore a `.flxbak` archive (bearer auth). |
+| `GET /healthz` | Internal liveness check. |
+| `GET /api/v1/system/status` | Current version pins and operation status (bearer auth). |
+| `POST /api/v1/system/updates` | Start a pinned component update (bearer auth). |
+| `POST /api/v1/backups/{name}/restore` | Validate and restore a `.flxbak` archive (bearer auth). |
 
 The updater does not update itself; its image is managed separately.
 

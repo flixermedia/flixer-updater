@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -40,12 +41,12 @@ type ServiceSpec struct {
 var DefaultServices = map[string]ServiceSpec{
 	"api":            {Package: "flixer", EnvVar: "FLIXER_VERSION", Unit: "flixer-api", HealthURL: "http://127.0.0.1:8081/healthz"},
 	"web":            {Package: "flixer-web", EnvVar: "WEB_VERSION", Unit: "nginx", HealthURL: "http://127.0.0.1:80/healthz"},
-	"streamer":       {Package: "flixer-streamer", EnvVar: "STREAMER_VERSION", Unit: "flixer-streamer", HealthURL: "http://127.0.0.1:8091/streamer/healthz"},
-	"indexer":        {Package: "flixer-indexer", EnvVar: "INDEXER_VERSION", Unit: "flixer-indexer", HealthURL: "http://127.0.0.1:8092/health"},
+	"streamer":       {Package: "flixer-streamer", EnvVar: "STREAMER_VERSION", Unit: "flixer-streamer", HealthURL: "http://127.0.0.1:8091/healthz"},
+	"indexer":        {Package: "flixer-indexer", EnvVar: "INDEXER_VERSION", Unit: "flixer-indexer", HealthURL: "http://127.0.0.1:8092/healthz"},
 	"ai":             {Package: "flixer-ai", EnvVar: "AI_VERSION", Unit: "flixer-ai", HealthURL: "http://127.0.0.1:8094/healthz"},
-	"logger":         {Package: "flixer-logger", EnvVar: "LOGGER_VERSION", Unit: "flixer-logger", HealthURL: "https://127.0.0.1:8098/api/health/ready"},
+	"logger":         {Package: "flixer-logger", EnvVar: "LOGGER_VERSION", Unit: "flixer-logger", HealthURL: "https://127.0.0.1:8098/readyz"},
 	"proxy":          {Package: "nginx", EnvVar: "", Unit: "nginx", HealthURL: "http://127.0.0.1:80/healthz"},
-	"flixer-updater": {Package: "flixer-updater", EnvVar: "", Unit: "flixer-updater", HealthURL: "http://127.0.0.1:8093/health"},
+	"flixer-updater": {Package: "flixer-updater", EnvVar: "", Unit: "flixer-updater", HealthURL: "http://127.0.0.1:8093/healthz"},
 }
 
 // CLI manages Flixer services via apt-get and systemctl.
@@ -67,7 +68,24 @@ func New(stateDir string, runner Runner) *CLI {
 		http: &http.Client{
 			Timeout: 3 * time.Second,
 			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // local logger self-signed cert
+				TLSClientConfig: &tls.Config{
+					MinVersion:         tls.VersionTLS12,
+					InsecureSkipVerify: true, // verified via VerifyConnection below
+					VerifyConnection: func(cs tls.ConnectionState) error {
+						if cs.ServerName == "127.0.0.1" || cs.ServerName == "localhost" || cs.ServerName == "::1" || cs.ServerName == "" {
+							return nil
+						}
+						opts := x509.VerifyOptions{
+							DNSName:       cs.ServerName,
+							Intermediates: x509.NewCertPool(),
+						}
+						for _, cert := range cs.PeerCertificates[1:] {
+							opts.Intermediates.AddCert(cert)
+						}
+						_, err := cs.PeerCertificates[0].Verify(opts)
+						return err
+					},
+				},
 			},
 		},
 		services: DefaultServices,

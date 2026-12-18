@@ -22,7 +22,7 @@ type configuration struct {
 
 // Load retries until the API is available, without blocking updater startup.
 func Load(ctx context.Context, baseURL, environment, release string, log *slog.Logger, client *http.Client, interval time.Duration) {
-	endpoint := strings.TrimRight(baseURL, "/") + "/api/sentry/config/updater"
+	endpoint := strings.TrimRight(baseURL, "/") + "/api/v1/sentry/config/updater"
 	for {
 		cfg, err := fetch(ctx, client, endpoint)
 		if err == nil {

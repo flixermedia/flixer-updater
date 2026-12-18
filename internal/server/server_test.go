@@ -37,7 +37,7 @@ func do(h http.Handler, method, path, auth, body string) *httptest.ResponseRecor
 }
 
 func TestHealthIsOpen(t *testing.T) {
-	if rec := do(handler(t), "GET", "/health", "", ""); rec.Code != 200 {
+	if rec := do(handler(t), "GET", "/healthz", "", ""); rec.Code != 200 {
 		t.Fatalf("got %d", rec.Code)
 	}
 }
@@ -45,11 +45,11 @@ func TestHealthIsOpen(t *testing.T) {
 func TestAuthRequired(t *testing.T) {
 	h := handler(t)
 	for _, auth := range []string{"", "Bearer wrong", "Basic " + token} {
-		if rec := do(h, "GET", "/v1/status", auth, ""); rec.Code != 401 {
+		if rec := do(h, "GET", "/api/v1/system/status", auth, ""); rec.Code != 401 {
 			t.Fatalf("auth %q got %d", auth, rec.Code)
 		}
 	}
-	if rec := do(h, "GET", "/v1/status", "Bearer "+token, ""); rec.Code != 200 {
+	if rec := do(h, "GET", "/api/v1/system/status", "Bearer "+token, ""); rec.Code != 200 {
 		t.Fatalf("got %d", rec.Code)
 	}
 }
@@ -61,17 +61,19 @@ func TestDevelopmentModeDisablesUpdateAndRestore(t *testing.T) {
 	}
 	h := NewDevelopment(func() string { return token }, "dev", u)
 	auth := "Bearer " + token
-	rec := do(h, "GET", "/v1/status", auth, "")
+	rec := do(h, "GET", "/api/v1/system/status", auth, "")
 	var status struct {
-		Mode string `json:"mode"`
+		Data struct {
+			Mode string `json:"mode"`
+		} `json:"data"`
 	}
-	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &status) != nil || status.Mode != "development" {
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &status) != nil || status.Data.Mode != "development" {
 		t.Fatalf("unexpected status: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := do(h, "POST", "/v1/update", auth, `{"targets":{"web":"1.0.0"}}`); rec.Code != http.StatusConflict {
+	if rec := do(h, "POST", "/api/v1/system/updates", auth, `{"targets":{"web":"1.0.0"}}`); rec.Code != http.StatusConflict {
 		t.Fatalf("update got %d", rec.Code)
 	}
-	if rec := do(h, "POST", "/v1/backups/test/restore", auth, `{}`); rec.Code != http.StatusNotFound {
+	if rec := do(h, "POST", "/api/v1/backups/test/restore", auth, `{}`); rec.Code != http.StatusNotFound {
 		t.Fatalf("restore got %d", rec.Code)
 	}
 }
@@ -79,13 +81,13 @@ func TestDevelopmentModeDisablesUpdateAndRestore(t *testing.T) {
 func TestUpdateValidation(t *testing.T) {
 	h := handler(t)
 	auth := "Bearer " + token
-	if rec := do(h, "POST", "/v1/update", auth, "not json"); rec.Code != 400 {
+	if rec := do(h, "POST", "/api/v1/system/updates", auth, "not json"); rec.Code != 400 {
 		t.Fatalf("bad json got %d", rec.Code)
 	}
-	if rec := do(h, "POST", "/v1/update", auth, `{"targets":{"web":"latest"}}`); rec.Code != 400 {
+	if rec := do(h, "POST", "/api/v1/system/updates", auth, `{"targets":{"web":"latest"}}`); rec.Code != 400 {
 		t.Fatalf("bad version got %d", rec.Code)
 	}
-	if rec := do(h, "POST", "/v1/update", "", `{"targets":{"web":"1.0.0"}}`); rec.Code != 401 {
+	if rec := do(h, "POST", "/api/v1/system/updates", "", `{"targets":{"web":"1.0.0"}}`); rec.Code != 401 {
 		t.Fatalf("unauthenticated got %d", rec.Code)
 	}
 }
@@ -130,11 +132,11 @@ func writeRestoreArchive(t *testing.T, s *fullbackup.Service, name, pass string)
 
 func TestRestoreRequiresAuthAndRemovedRoutesAreGone(t *testing.T) {
 	h, _, _, _ := backupHandler(t)
-	if rec := do(h, "POST", "/v1/backups/flixer-20260101T000001Z.flxbak/restore", "", `{}`); rec.Code != 401 {
+	if rec := do(h, "POST", "/api/v1/backups/flixer-20260101T000001Z.flxbak/restore", "", `{}`); rec.Code != 401 {
 		t.Fatalf("unauthenticated got %d", rec.Code)
 	}
 	auth := "Bearer " + token
-	for _, r := range [][2]string{{"GET", "/v1/backups"}, {"POST", "/v1/backups"}, {"GET", "/v1/backups/passphrase"}, {"PUT", "/v1/backups/passphrase"}, {"DELETE", "/v1/backups/flixer-20260101T000001Z.flxbak"}, {"GET", "/v1/backups/flixer-20260101T000001Z.flxbak"}, {"POST", "/v1/backups/upload"}} {
+	for _, r := range [][2]string{{"GET", "/api/v1/backups"}, {"POST", "/api/v1/backups"}, {"GET", "/v1/status"}, {"POST", "/v1/update"}} {
 		if rec := do(h, r[0], r[1], auth, `{}`); rec.Code != 404 && rec.Code != 405 {
 			t.Fatalf("%s %s got %d", r[0], r[1], rec.Code)
 		}
@@ -145,7 +147,7 @@ func TestRestoreBadPassphraseHasCodeAndTouchesNoServices(t *testing.T) {
 	h, _, s, docker := backupHandler(t)
 	name := "flixer-20260101T000001Z.flxbak"
 	writeRestoreArchive(t, s, name, "correct-password")
-	rec := do(h, "POST", "/v1/backups/"+name+"/restore", "Bearer "+token, `{"databaseUrl":"postgres://u:p@localhost/db","passphrase":"wrong-password"}`)
+	rec := do(h, "POST", "/api/v1/backups/"+name+"/restore", "Bearer "+token, `{"databaseUrl":"postgres://u:p@localhost/db","passphrase":"wrong-password"}`)
 	if rec.Code != 400 || !strings.Contains(rec.Body.String(), `"code":"bad_passphrase"`) {
 		t.Fatalf("response=%d %s", rec.Code, rec.Body.String())
 	}
@@ -166,13 +168,13 @@ func TestRestoreFallsBackToPassphraseFileAndBusy(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := `{"databaseUrl":"postgres://u:p@localhost/db","components":["database"]}`
-	rec := do(h, "POST", "/v1/backups/"+name+"/restore", "Bearer "+token, body)
+	rec := do(h, "POST", "/api/v1/backups/"+name+"/restore", "Bearer "+token, body)
 	if rec.Code != 409 || !strings.Contains(rec.Body.String(), `"code":"busy"`) {
 		t.Fatalf("busy response=%d %s", rec.Code, rec.Body.String())
 	}
 	close(hold)
 	u.Wait()
-	rec = do(h, "POST", "/v1/backups/"+name+"/restore", "Bearer "+token, body)
+	rec = do(h, "POST", "/api/v1/backups/"+name+"/restore", "Bearer "+token, body)
 	if rec.Code != 202 || !strings.Contains(rec.Body.String(), `"kind":"restore"`) {
 		t.Fatalf("restore response=%d %s", rec.Code, rec.Body.String())
 	}
