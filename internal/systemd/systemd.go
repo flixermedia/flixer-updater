@@ -44,6 +44,7 @@ var DefaultServices = map[string]ServiceSpec{
 	"streamer":       {Package: "flixer-streamer", EnvVar: "STREAMER_VERSION", Unit: "flixer-streamer", HealthURL: "http://127.0.0.1:8091/healthz"},
 	"indexer":        {Package: "flixer-indexer", EnvVar: "INDEXER_VERSION", Unit: "flixer-indexer", HealthURL: "http://127.0.0.1:8092/healthz"},
 	"ai":             {Package: "flixer-ai", EnvVar: "AI_VERSION", Unit: "flixer-ai", HealthURL: "http://127.0.0.1:8094/healthz"},
+	"fetcher":        {Package: "flixer-fetcher", EnvVar: "FETCHER_VERSION", Unit: "flixer-fetcher", HealthURL: "http://127.0.0.1:8099/healthz"},
 	"logger":         {Package: "flixer-logger", EnvVar: "LOGGER_VERSION", Unit: "flixer-logger", HealthURL: "https://127.0.0.1:8098/readyz"},
 	"proxy":          {Package: "nginx", EnvVar: "", Unit: "nginx", HealthURL: "http://127.0.0.1:80/healthz"},
 	"flixer-updater": {Package: "flixer-updater", EnvVar: "", Unit: "flixer-updater", HealthURL: "http://127.0.0.1:8093/healthz"},
