@@ -40,9 +40,11 @@ func newHandler(token func() string, version string, u *updater.Updater, mode st
 	if len(backupServices) > 0 {
 		backups = backupServices[0]
 	}
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+	healthHandler := func(w http.ResponseWriter, _ *http.Request) {
 		writeData(w, http.StatusOK, map[string]string{"status": "ok", "version": version})
-	})
+	}
+	mux.HandleFunc("GET /healthz", healthHandler)
+	mux.HandleFunc("GET /health", healthHandler)
 	mux.HandleFunc("GET /api/v1/system/status", authed(token, func(w http.ResponseWriter, _ *http.Request) {
 		writeData(w, http.StatusOK, map[string]any{"version": version, "state": u.Snapshot(), "mode": mode})
 	}))
