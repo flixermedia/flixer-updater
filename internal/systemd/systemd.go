@@ -197,7 +197,7 @@ func (c *CLI) StageBetaDebs(ctx context.Context, assets map[string]map[string]st
 		return err
 	}
 	arch := runtime.GOARCH
-	client := &http.Client{Timeout: 2 * time.Minute}
+	client := &http.Client{Timeout: 10 * time.Minute}
 	for component, byArch := range assets {
 		svcName, ok := componentToService[component]
 		if !ok {
