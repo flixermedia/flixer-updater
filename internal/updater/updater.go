@@ -27,6 +27,7 @@ var Components = map[string]struct{ Service, EnvVar, ImageEnvVar string }{
 	"web":      {"web", "WEB_VERSION", "WEB_IMAGE"},
 	"streamer": {"streamer", "STREAMER_VERSION", "STREAMER_IMAGE"},
 	"indexer":  {"indexer", "INDEXER_VERSION", "INDEXER_IMAGE"},
+	"fetcher":  {"fetcher", "FETCHER_VERSION", "FETCHER_IMAGE"},
 	"ai":       {"ai", "AI_VERSION", "AI_IMAGE"},
 	"logger":   {"logger", "LOGGER_VERSION", "LOGGER_IMAGE"},
 	"updater":  {"flixer-updater", "UPDATER_VERSION", "UPDATER_IMAGE"},
@@ -34,7 +35,7 @@ var Components = map[string]struct{ Service, EnvVar, ImageEnvVar string }{
 
 // updateOrder keeps the API last: it is the service that asked for the update, and the dashboard needs it back.
 // updater is excluded because it self-updates after all other services are healthy.
-var updateOrder = []string{"logger", "ai", "streamer", "indexer", "web", "flixer"}
+var updateOrder = []string{"logger", "ai", "streamer", "indexer", "fetcher", "web", "flixer"}
 
 var (
 	releasePattern = regexp.MustCompile(`^\d{1,4}\.\d{1,4}\.\d{1,4}$`)
@@ -436,6 +437,31 @@ func (u *Updater) execute(order []string, targets, previous, reqImages map[strin
 				_ = u.setPinned(pinnedBefore, imagesBefore)
 				u.finish(StatusFailed, "Could not download the beta packages, so nothing was changed: "+err.Error())
 				return
+			}
+		}
+	}
+
+	if slices.Contains(order, "fetcher") {
+		if cfgOut, cfgErr := u.opts.Docker.Compose(ctx, "config", "--services"); cfgErr == nil {
+			hasFetcher := false
+			for _, line := range strings.Split(cfgOut, "\n") {
+				if strings.TrimSpace(line) == "fetcher" {
+					hasFetcher = true
+					break
+				}
+			}
+			if !hasFetcher {
+				if slices.Contains(order, "flixer") {
+					if cd, ok := u.opts.Docker.(ConfigDocker); ok && configDir != "" {
+						_, _ = cd.ComposeWithConfig(ctx, configDir, "pull", "api")
+					} else {
+						_, _ = u.opts.Docker.Compose(ctx, "pull", "api")
+					}
+					_, _ = u.opts.Docker.Compose(ctx, "up", "--detach", "--no-deps", "api")
+				}
+				if refresher, ok := u.opts.Docker.(GPUConfigRefresher); ok {
+					_, _ = refresher.RefreshGPUConfigs(ctx)
+				}
 			}
 		}
 	}

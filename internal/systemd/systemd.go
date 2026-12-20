@@ -176,6 +176,7 @@ var componentToService = map[string]string{
 	"web":      "web",
 	"streamer": "streamer",
 	"indexer":  "indexer",
+	"fetcher":  "fetcher",
 	"ai":       "ai",
 	"logger":   "logger",
 	"updater":  "flixer-updater",
@@ -318,6 +319,8 @@ func (c *CLI) up(ctx context.Context, services []string, versions map[string]str
 		action := "restart"
 		if svc == "web" {
 			action = "reload"
+		} else if svc == "fetcher" {
+			_, _ = c.runner(ctx, "systemctl", "enable", spec.Unit)
 		}
 		if out, err := c.runner(ctx, "systemctl", action, spec.Unit); err != nil {
 			return out, fmt.Errorf("systemctl %s %s: %s: %w", action, spec.Unit, out, err)
